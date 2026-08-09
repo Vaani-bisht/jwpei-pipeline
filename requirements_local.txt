@@ -1,0 +1,14 @@
+# Dependencies needed to run the scraper + cleaning + clustering scripts LOCALLY.
+# These are NOT needed by the deployed Streamlit dashboard, and deliberately kept out
+# of requirements.txt so Streamlit Cloud deploys stay fast and don't try to compile
+# heavy packages (curl_cffi, playwright) that have no purpose running on a cloud server.
+#
+# Install locally with:
+#   pip install -r requirements-local.txt
+
+pydantic==2.8.2
+scikit-learn==1.5.1
+numpy==1.26.4
+playwright==1.46.0
+curl_cffi==0.7.1
+beautifulsoup4==4.12.3
