@@ -1,0 +1,14 @@
+.env
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Local data files (large/regenerable — not portfolio-relevant to commit)
+data/*.csv
+
+# OS/editor junk
+.DS_Store
+.vscode/
