@@ -17,8 +17,10 @@ load_dotenv()
 
 st.set_page_config(page_title="JW PEI Product Intelligence", page_icon="👜", layout="wide")
 
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-DB_NAME = os.getenv("MONGO_DB_NAME", "jwpei_pipeline")
+# Read Mongo connection info from Streamlit Cloud secrets if available (deployed),
+# otherwise fall back to local .env (running on your own machine).
+MONGO_URI = st.secrets.get("MONGO_URI", os.getenv("MONGO_URI", "mongodb://localhost:27017"))
+DB_NAME = st.secrets.get("MONGO_DB_NAME", os.getenv("MONGO_DB_NAME", "jwpei_pipeline"))
 
 
 # ---------------------------------------------------------------------------
@@ -217,5 +219,5 @@ if not preview_df.empty and "image_url" in preview_df.columns:
     for i, (_, row) in enumerate(preview_df.iterrows()):
         with img_cols[i % 4]:
             if row.get("image_url"):
-                st.image(row["image_url"], use_container_width=True)
+                st.image(row["image_url"], use_column_width=True)
             st.caption(f"{row['title'][:40]}\n${row['price']:.0f}")
