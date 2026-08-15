@@ -17,10 +17,36 @@ load_dotenv()
 
 st.set_page_config(page_title="JW PEI Product Intelligence", page_icon="👜", layout="wide")
 
-# Read Mongo connection info from Streamlit Cloud secrets if available (deployed),
-# otherwise fall back to local .env (running on your own machine).
-MONGO_URI = st.secrets.get("MONGO_URI", os.getenv("MONGO_URI", "mongodb://localhost:27017"))
-DB_NAME = st.secrets.get("MONGO_DB_NAME", os.getenv("MONGO_DB_NAME", "jwpei_pipeline"))
+
+def show_image(url: str):
+    """
+    Streamlit renamed st.image's width parameter between versions
+    (use_column_width -> use_container_width), and different environments here may run
+    different Streamlit versions (local venv vs. the pinned version on Streamlit Cloud).
+    Try the current name first, fall back to the old one, so this works either way
+    without needing to keep every environment in lockstep.
+    """
+    try:
+        st.image(url, use_container_width=True)
+    except TypeError:
+        st.image(url, use_column_width=True)
+
+
+def get_config(key: str, default: str) -> str:
+    """Reads from Streamlit Cloud secrets if available, else falls back to local .env.
+    st.secrets raises an error (not just a missing key) if no secrets.toml exists at all,
+    which is the normal case when running locally — so we guard with try/except rather
+    than relying on .get()'s default, which doesn't protect against that."""
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.getenv(key, default)
+
+
+MONGO_URI = get_config("MONGO_URI", "mongodb://localhost:27017")
+DB_NAME = get_config("MONGO_DB_NAME", "jwpei_pipeline")
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +85,7 @@ CLUSTER_LABELS = {
 # Header + top-line KPIs
 # ---------------------------------------------------------------------------
 st.title("👜 JW PEI Product Intelligence Dashboard")
-st.caption("End-to-end pipeline: Playwright scraping → MongoDB → cleaning → TF-IDF + KMeans clustering")
+st.caption("End-to-end pipeline: Playwright scraping → MongoDB → cleaning → sentence embeddings + Gaussian Mixture clustering")
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Total Products", f"{len(products_df):,}")
@@ -74,7 +100,7 @@ st.divider()
 # Section 1: Cluster overview
 # ---------------------------------------------------------------------------
 st.header("Product Clusters")
-st.caption("Products grouped by description similarity + price using TF-IDF + KMeans")
+st.caption("Products grouped using sentence embeddings + Gaussian Mixture clustering (k=9), selected via systematic evaluation — see /reports for benchmarks")
 
 if not summaries_df.empty:
     left, right = st.columns([1, 1])
@@ -219,5 +245,5 @@ if not preview_df.empty and "image_url" in preview_df.columns:
     for i, (_, row) in enumerate(preview_df.iterrows()):
         with img_cols[i % 4]:
             if row.get("image_url"):
-                st.image(row["image_url"], use_column_width=True)
+                show_image(row["image_url"])
             st.caption(f"{row['title'][:40]}\n${row['price']:.0f}")

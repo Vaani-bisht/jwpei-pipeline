@@ -1,15 +1,27 @@
 """
-Basic ML layer: groups products into clusters based on their description text + price,
-using TF-IDF (text -> numbers) + KMeans (unsupervised grouping).
+PRODUCTION clustering script — this is what actually runs to generate the clusters shown
+in the live dashboard.
 
-Why clustering instead of sentiment analysis: your scraped data has no reviews or ratings —
-it's product catalog data (title, description, price, color, size). Clustering is the ML
-technique that actually fits this data, and it's a legitimate, explainable portfolio project:
-"I grouped ~X products into clusters based on description similarity and price, which could
-power a 'customers who liked this also liked...' recommendation feature."
+CONFIGURATION CHANGE (evidence-based): earlier versions of this script used TF-IDF + KMeans
+with an eyeballed k=5, then k=8. We since ran a systematic evaluation (see
+ml/evaluate_clustering.py and reports/clustering_evaluation_results.csv) comparing 3 feature
+representations x 4 algorithms x 10 values of k, validated against title-derived proxy labels.
+Result: sentence embeddings + Gaussian Mixture (k=9) achieved an Adjusted Rand Index of 0.323
+against TF-IDF's best of 0.107 — roughly 3x better at recovering real bag-type structure —
+with moderate bootstrap stability (mean pairwise ARI = 0.497, 15 resamples). This script now
+uses that evidence-backed configuration instead of the original hand-picked one.
+
+DESIGN NOTE — why we still use TF-IDF for anything: Gaussian Mixture on embeddings produces
+better CLUSTER ASSIGNMENTS, but a GMM's cluster means live in 384-dimensional embedding space,
+which isn't human-readable. So we decouple two separate jobs:
+  1. ASSIGNING products to clusters      -> embeddings + Gaussian Mixture (the validated choice)
+  2. DESCRIBING each cluster in English  -> a post-hoc TF-IDF pass, run only for interpretability,
+                                             computing which words are most distinctive of each
+                                             cluster's descriptions (not used for the clustering
+                                             decision itself)
 
 Run from the project root:
-    python ml/cluster_products.py
+    python -m ml.cluster_products
 """
 import logging
 import os
@@ -18,9 +30,10 @@ import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from pymongo import MongoClient, UpdateOne
-from sklearn.cluster import KMeans
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.preprocessing import StandardScaler
+from sklearn.mixture import GaussianMixture
+
+from ml.feature_builders import build_embedding_features
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -30,7 +43,9 @@ MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 DB_NAME = os.getenv("MONGO_DB_NAME", "jwpei_pipeline")
 PROCESSED_COLLECTION = "processed_products"
 
-N_CLUSTERS = 8  # start here; tune based on how many distinct product "families" you actually have
+# Evidence-based choice — see docstring above and reports/clustering_evaluation_results.csv
+N_CLUSTERS = 9
+ALGORITHM_NAME = "GaussianMixture (embeddings)"
 
 
 def load_processed_products() -> pd.DataFrame:
@@ -41,56 +56,43 @@ def load_processed_products() -> pd.DataFrame:
     return df
 
 
-def build_feature_matrix(df: pd.DataFrame):
-    """
-    Combine two feature types into one matrix:
-      1. TF-IDF vectors from the product description (captures style/material/use-case similarity)
-      2. Scaled price (captures price-tier similarity)
-    We weight text more heavily than price since description is the richer signal, but price
-    still matters — two bags with similar descriptions at very different price points probably
-    shouldn't cluster identically (one might be a premium line, one a basic line).
-    """
-    text_data = df["description"].fillna("")
-    vectorizer = TfidfVectorizer(max_features=300, stop_words="english", min_df=2)
-    text_matrix = vectorizer.fit_transform(text_data).toarray()
-
-    price_scaled = StandardScaler().fit_transform(df[["price"]].fillna(df["price"].median()))
-
-    # Downweight price relative to text so clustering is driven mainly by product description
-    combined = np.hstack([text_matrix, price_scaled * 0.5])
-    return combined, vectorizer
-
-
-def run_clustering(n_clusters: int = N_CLUSTERS) -> pd.DataFrame:
-    df = load_processed_products()
-
+def assign_clusters(df: pd.DataFrame, n_clusters: int = N_CLUSTERS) -> pd.DataFrame:
+    """The validated clustering step: sentence embeddings + Gaussian Mixture."""
     if len(df) < n_clusters:
         logger.warning(
-            "Only %d products but asked for %d clusters — reducing to %d clusters.",
+            "Only %d products but asked for %d clusters — reducing to %d.",
             len(df), n_clusters, max(2, len(df) // 2)
         )
         n_clusters = max(2, len(df) // 2)
 
-    features, vectorizer = build_feature_matrix(df)
-
-    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-    df["cluster"] = kmeans.fit_predict(features)
-
-    # Show the top descriptive words per cluster — this is what you screenshot for your
-    # README/resume portfolio ("Cluster 2: leather, crossbody, everyday...")
-    terms = vectorizer.get_feature_names_out()
-    logger.info("\n=== Cluster Summaries ===")
-    for cluster_id in sorted(df["cluster"].unique()):
-        cluster_center = kmeans.cluster_centers_[cluster_id][: len(terms)]
-        top_term_idxs = cluster_center.argsort()[-8:][::-1]
-        top_terms = [terms[i] for i in top_term_idxs]
-        cluster_df = df[df["cluster"] == cluster_id]
-        logger.info(
-            "Cluster %d (%d products, avg price $%.2f): top terms = %s",
-            cluster_id, len(cluster_df), cluster_df["price"].mean(), ", ".join(top_terms)
-        )
-
+    embeddings = build_embedding_features(df)
+    gmm = GaussianMixture(n_components=n_clusters, random_state=42, n_init=3)
+    df = df.copy()
+    df["cluster"] = gmm.fit_predict(embeddings)
     return df
+
+
+def compute_top_terms_per_cluster(df: pd.DataFrame, top_n: int = 10) -> dict:
+    """
+    Post-hoc interpretability pass — NOT used for clustering itself (see module docstring).
+    For each cluster, finds the words with the highest MEAN TF-IDF score among that
+    cluster's descriptions, which surfaces terms that are both frequent and distinctive
+    for that group (standard TF-IDF weighting handles the 'distinctive' part automatically —
+    words common to ALL clusters get down-weighted).
+    """
+    text_data = df["description"].fillna("")
+    vectorizer = TfidfVectorizer(max_features=300, stop_words="english", min_df=2)
+    tfidf_matrix = vectorizer.fit_transform(text_data).toarray()
+    terms = vectorizer.get_feature_names_out()
+
+    top_terms_by_cluster = {}
+    for cluster_id in sorted(df["cluster"].unique()):
+        mask = (df["cluster"] == cluster_id).values
+        mean_tfidf = tfidf_matrix[mask].mean(axis=0)
+        top_idxs = mean_tfidf.argsort()[-top_n:][::-1]
+        top_terms_by_cluster[int(cluster_id)] = [terms[i] for i in top_idxs]
+
+    return top_terms_by_cluster
 
 
 def save_clusters_to_mongo(df: pd.DataFrame):
@@ -101,74 +103,55 @@ def save_clusters_to_mongo(df: pd.DataFrame):
         for _, row in df.iterrows()
     ]
     result = collection.bulk_write(ops, ordered=False)
-    # matched_count = docs the filter found; modified_count = docs whose value actually changed
-    # (MongoDB doesn't count a $set as "modified" if the new value equals the old one).
-    # Logging both avoids the confusing "0 products" message when writes actually succeeded.
     logger.info(
         "Cluster label write: %d ops sent, %d matched, %d modified, %d upserted.",
         len(ops), result.matched_count, result.modified_count, result.upserted_count
     )
     if result.matched_count == 0:
         logger.error(
-            "ZERO documents matched — this means 'product_url' values in this DataFrame don't "
-            "match what's stored in MongoDB. Check for encoding issues or a wrong collection/DB."
+            "ZERO documents matched — 'product_url' values in this DataFrame don't match "
+            "what's stored in MongoDB. Check for a wrong collection/DB or encoding issue."
         )
 
 
-def save_cluster_summaries(df: pd.DataFrame, kmeans: KMeans, vectorizer: TfidfVectorizer):
-    """
-    Save one summary document per cluster (size, avg price, top descriptive terms) to its
-    own collection. Saving this once here means the dashboard can read it instantly instead
-    of re-running TF-IDF + KMeans every time someone opens the page.
-    """
+def save_cluster_summaries(df: pd.DataFrame, top_terms_by_cluster: dict):
+    """Save one summary document per cluster to its own collection, so the dashboard reads
+    instantly instead of recomputing embeddings + GMM + TF-IDF on every page load."""
     client = MongoClient(MONGO_URI)
     summaries_collection = client[DB_NAME]["cluster_summaries"]
 
-    terms = vectorizer.get_feature_names_out()
     summaries = []
     for cluster_id in sorted(df["cluster"].unique()):
-        cluster_center = kmeans.cluster_centers_[cluster_id][: len(terms)]
-        top_term_idxs = cluster_center.argsort()[-10:][::-1]
-        top_terms = [terms[i] for i in top_term_idxs]
         cluster_df = df[df["cluster"] == cluster_id]
-
         summaries.append({
             "cluster": int(cluster_id),
             "product_count": int(len(cluster_df)),
             "avg_price": float(cluster_df["price"].mean()),
             "min_price": float(cluster_df["price"].min()),
             "max_price": float(cluster_df["price"].max()),
-            "top_terms": top_terms,
+            "top_terms": top_terms_by_cluster.get(int(cluster_id), []),
             "top_colors": cluster_df["color"].value_counts().head(5).to_dict(),
+            "algorithm": ALGORITHM_NAME,
         })
 
-    summaries_collection.delete_many({})  # clear old summaries before writing fresh ones
+    summaries_collection.delete_many({})
     summaries_collection.insert_many(summaries)
     logger.info("Saved %d cluster summaries to 'cluster_summaries'.", len(summaries))
 
 
 if __name__ == "__main__":
     df = load_processed_products()
+    df = assign_clusters(df)
+    top_terms_by_cluster = compute_top_terms_per_cluster(df)
 
-    n_clusters = N_CLUSTERS
-    if len(df) < n_clusters:
-        n_clusters = max(2, len(df) // 2)
-
-    features, vectorizer = build_feature_matrix(df)
-    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-    df["cluster"] = kmeans.fit_predict(features)
-
-    terms = vectorizer.get_feature_names_out()
-    logger.info("\n=== Cluster Summaries ===")
+    logger.info("\n=== Cluster Summaries (%s, k=%d) ===", ALGORITHM_NAME, N_CLUSTERS)
     for cluster_id in sorted(df["cluster"].unique()):
-        cluster_center = kmeans.cluster_centers_[cluster_id][: len(terms)]
-        top_term_idxs = cluster_center.argsort()[-8:][::-1]
-        top_terms = [terms[i] for i in top_term_idxs]
         cluster_df = df[df["cluster"] == cluster_id]
+        terms = top_terms_by_cluster[cluster_id]
         logger.info(
             "Cluster %d (%d products, avg price $%.2f): top terms = %s",
-            cluster_id, len(cluster_df), cluster_df["price"].mean(), ", ".join(top_terms)
+            cluster_id, len(cluster_df), cluster_df["price"].mean(), ", ".join(terms)
         )
 
     save_clusters_to_mongo(df)
-    save_cluster_summaries(df, kmeans, vectorizer)
+    save_cluster_summaries(df, top_terms_by_cluster)
