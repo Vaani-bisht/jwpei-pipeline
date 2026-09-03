@@ -5,7 +5,6 @@ Kept as two functions on purpose:
   - clean_dataframe(): pure pandas transformation, no database code — you can unit test
     this with a plain DataFrame, no MongoDB required.
   - run_cleaning_pipeline(): the thin I/O wrapper that actually talks to Mongo.
-This split is a small thing but it's exactly what interviewers mean by "testable code."
 
 Run from the project root:
     python pipeline/clean_data.py
